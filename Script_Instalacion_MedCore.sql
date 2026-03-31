@@ -192,6 +192,7 @@ GO
 CREATE VIEW vw_ReporteCitasLogistica AS
 SELECT 
     C.CitaID,
+    C.DoctorID, 
     E.NombreEntidad AS Clinica,
     D.Nombre + ' ' + D.Apellido AS Doctor,
     P.Nombre + ' ' + P.Apellido AS Paciente,
