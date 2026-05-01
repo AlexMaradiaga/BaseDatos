@@ -18,7 +18,7 @@ IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('Pacientes'
     ALTER TABLE Pacientes ADD NumeroPoliza VARCHAR(50) NULL;
 
 IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('Pacientes') AND name = 'NombreContactoEmergencia')
-    ALTER TABLE Pacientes ADD NombreContactoEmergencia VARCHAR(100) NULL; -- Corregido el nombre para match con el SP
+    ALTER TABLE Pacientes ADD NombreContactoEmergencia VARCHAR(100) NULL;
 
 IF NOT EXISTS (SELECT * FROM sys.columns WHERE object_id = OBJECT_ID('Pacientes') AND name = 'TelefonoContactoEmergencia')
     ALTER TABLE Pacientes ADD TelefonoContactoEmergencia VARCHAR(20) NULL;
