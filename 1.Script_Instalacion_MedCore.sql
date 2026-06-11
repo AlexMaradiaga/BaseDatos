@@ -128,9 +128,12 @@ CREATE TABLE Recetas (
     RecetaID INT PRIMARY KEY IDENTITY(1,1),
     ConsultaID INT NOT NULL,
     CodigoCanje UNIQUEIDENTIFIER DEFAULT NEWID(),
-    DetalleMedicamentos NVARCHAR(MAX) NOT NULL,
+    NombreMedicamento NVARCHAR(200) NOT NULL,
+    Dosis NVARCHAR(200) NOT NULL,
+    Indicaciones NVARCHAR(MAX) NOT NULL,
     YaCanjeada BIT DEFAULT 0,
     Estado BIT DEFAULT 1,
+    FechaEmision datetime null,
     FOREIGN KEY (ConsultaID) REFERENCES Consultas(ConsultaID)
 );
 

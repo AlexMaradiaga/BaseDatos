@@ -10,18 +10,46 @@ CREATE PROCEDURE sp_FinalizarConsulta
     @Diagnostico NVARCHAR(MAX),
     @NotasMedicas NVARCHAR(MAX),
     @PayloadJson NVARCHAR(MAX), 
-    @EstadoFinalCita NVARCHAR(20) 
+    @EstadoFinalCita NVARCHAR(20)
 AS
 BEGIN
     SET NOCOUNT ON;
     BEGIN TRY
         BEGIN TRANSACTION;
             
-            INSERT INTO Consultas (CitaID, Diagnostico, NotasMedicas, FechaCreacion, Estado)
-            VALUES (@CitaID, @Diagnostico, @NotasMedicas, GETDATE(), 1);
+            DECLARE @ConsultaID INT;
 
-            DECLARE @ConsultaID INT = SCOPE_IDENTITY();
+            -- 1. VERIFICACIÓN Y ACTUALIZACIÓN PROTECTORA DE LA CONSULTA BASE
+            IF EXISTS (SELECT 1 FROM Consultas WHERE CitaID = @CitaID)
+            BEGIN
+                SELECT @ConsultaID = ConsultaID FROM Consultas WHERE CitaID = @CitaID;
 
+                UPDATE Consultas 
+                SET Diagnostico = ISNULL(NULLIF(@Diagnostico, ''), 'Sin diagnóstico específico registrado'),
+                    NotasMedicas = @NotasMedicas
+                WHERE ConsultaID = @ConsultaID;
+
+                -- Limpieza en cascada estricta para evitar duplicaciones
+                DELETE FROM Consulta_SignosVitales WHERE ConsultaID = @ConsultaID;
+                DELETE FROM Recetas WHERE ConsultaID = @ConsultaID;
+                DELETE FROM Consulta_Hallazgos WHERE ConsultaID = @ConsultaID;
+                DELETE FROM Consulta_Examen_Sistemas WHERE ConsultaID = @ConsultaID;
+            END
+            ELSE
+            BEGIN
+                INSERT INTO Consultas (CitaID, Diagnostico, NotasMedicas, FechaCreacion, Estado)
+                VALUES (
+                    @CitaID, 
+                    ISNULL(NULLIF(@Diagnostico, ''), 'Sin diagnóstico específico registrado'), 
+                    @NotasMedicas, 
+                    GETDATE(), 
+                    1
+                );
+
+                SET @ConsultaID = SCOPE_IDENTITY();
+            END
+
+            -- 2. INSERTAR SIGNOS VITALES ACTUALIZADOS
             INSERT INTO Consulta_SignosVitales (ConsultaID, PresionArterial, FrecuenciaCardiaca, Temperatura, FrecuenciaRespiratoria, FechaRegistro)
             SELECT 
                 @ConsultaID,
@@ -30,50 +58,116 @@ BEGIN
                 ISNULL(TRY_CAST(JSON_VALUE(@PayloadJson, '$.signos_vitales.temp') AS FLOAT), 0.0),
                 ISNULL(TRY_CAST(JSON_VALUE(@PayloadJson, '$.signos_vitales.respiracion') AS INT), 0),
                 GETDATE();
-
+              
+            -- 3. INSERTAR RECETAS NUEVAS
             INSERT INTO Recetas (ConsultaID, NombreMedicamento, Dosis, Indicaciones, YaCanjeada, Estado)
-            SELECT @ConsultaID, NombreMedicamento, Dosis, Indicaciones, 0, 1
+            SELECT 
+                @ConsultaID, 
+                m.NombreMedicamento, 
+                m.Dosis, 
+                m.Indicaciones, 
+                0, 
+                1
             FROM OPENJSON(@PayloadJson, '$.detalle_medicamentos')
             WITH (
                 NombreMedicamento NVARCHAR(200) '$.NombreMedicamento',
                 Dosis NVARCHAR(200) '$.Dosis',
                 Indicaciones NVARCHAR(MAX) '$.Indicaciones'
-            );
+            ) AS m;
 
-            DECLARE @ExamenID INT;
+            -- 4. PROCESAR EXAMEN FÍSICO POR SISTEMAS (Mapeo Blindado con CROSS APPLY)
             DECLARE @HallazgosRaw NVARCHAR(MAX);
 
-            SET @HallazgosRaw = JSON_QUERY(@PayloadJson, '$.examen_fisico_opciones.general');
+            -- --- Sistema General ---
+            DECLARE @ExamenGeneralID INT;
+            SET @HallazgosRaw = ISNULL(JSON_QUERY(@PayloadJson, '$.examen_physic_opciones.general'), JSON_QUERY(@PayloadJson, '$.examen_fisico_opciones.general'));
+            
             INSERT INTO Consulta_Examen_Sistemas (ConsultaID, SistemaID, EsNormal, NotasAdicionales, CreadoEn)
             VALUES (@ConsultaID, 'general', CASE WHEN EXISTS (SELECT 1 FROM OPENJSON(@HallazgosRaw) WHERE value = 'true' OR value = 1) THEN 0 ELSE 1 END, JSON_VALUE(@PayloadJson, '$.examen_fisico_notas.general'), GETDATE());
-            SET @ExamenID = SCOPE_IDENTITY();
-            INSERT INTO Consulta_Hallazgos (ExamenSistemaID, NombreHallazgo) SELECT @ExamenID, [key] FROM OPENJSON(@HallazgosRaw) WHERE value = 'true' OR value = 1;
+            
+            SET @ExamenGeneralID = SCOPE_IDENTITY();
+            
+            IF @ExamenGeneralID IS NOT NULL AND @ConsultaID IS NOT NULL
+            BEGIN
+                INSERT INTO Consulta_Hallazgos (ConsultaID, ExamenSistemaID, NombreHallazgo, Activo)
+                SELECT @ConsultaID, @ExamenGeneralID, j.[key], 1
+                FROM OPENJSON(@HallazgosRaw) j
+                WHERE j.value = 'true' OR j.value = 1;
+            END
 
+            -- --- Sistema Cardiovascular ---
+            DECLARE @ExamenCardioID INT;
             SET @HallazgosRaw = JSON_QUERY(@PayloadJson, '$.examen_fisico_opciones.cardiovascular');
+            
             INSERT INTO Consulta_Examen_Sistemas (ConsultaID, SistemaID, EsNormal, NotasAdicionales, CreadoEn)
             VALUES (@ConsultaID, 'cardiovascular', CASE WHEN EXISTS (SELECT 1 FROM OPENJSON(@HallazgosRaw) WHERE value = 'true' OR value = 1) THEN 0 ELSE 1 END, JSON_VALUE(@PayloadJson, '$.examen_fisico_notas.cardiovascular'), GETDATE());
-            SET @ExamenID = SCOPE_IDENTITY();
-            INSERT INTO Consulta_Hallazgos (ExamenSistemaID, NombreHallazgo) SELECT @ExamenID, [key] FROM OPENJSON(@HallazgosRaw) WHERE value = 'true' OR value = 1;
+            
+            SET @ExamenCardioID = SCOPE_IDENTITY();
+            
+            IF @ExamenCardioID IS NOT NULL AND @ConsultaID IS NOT NULL
+            BEGIN
+                INSERT INTO Consulta_Hallazgos (ConsultaID, ExamenSistemaID, NombreHallazgo, Activo)
+                SELECT @ConsultaID, @ExamenCardioID, j.[key], 1
+                FROM OPENJSON(@HallazgosRaw) j
+                WHERE j.value = 'true' OR j.value = 1;
+            END
 
+            -- --- Sistema Respiratorio ---
+            DECLARE @ExamenRespID INT;
             SET @HallazgosRaw = JSON_QUERY(@PayloadJson, '$.examen_fisico_opciones.respiratorio');
+            
             INSERT INTO Consulta_Examen_Sistemas (ConsultaID, SistemaID, EsNormal, NotasAdicionales, CreadoEn)
             VALUES (@ConsultaID, 'respiratorio', CASE WHEN EXISTS (SELECT 1 FROM OPENJSON(@HallazgosRaw) WHERE value = 'true' OR value = 1) THEN 0 ELSE 1 END, JSON_VALUE(@PayloadJson, '$.examen_fisico_notas.respiratorio'), GETDATE());
-            SET @ExamenID = SCOPE_IDENTITY();
-            INSERT INTO Consulta_Hallazgos (ExamenSistemaID, NombreHallazgo) SELECT @ExamenID, [key] FROM OPENJSON(@HallazgosRaw) WHERE value = 'true' OR value = 1;
+            
+            SET @ExamenRespID = SCOPE_IDENTITY();
+            
+            IF @ExamenRespID IS NOT NULL AND @ConsultaID IS NOT NULL
+            BEGIN
+                INSERT INTO Consulta_Hallazgos (ConsultaID, ExamenSistemaID, NombreHallazgo, Activo)
+                SELECT @ConsultaID, @ExamenRespID, j.[key], 1
+                FROM OPENJSON(@HallazgosRaw) j
+                WHERE j.value = 'true' OR j.value = 1;
+            END
 
+            -- --- Sistema Abdomen ---
+            DECLARE @ExamenAbdomenID INT;
             SET @HallazgosRaw = JSON_QUERY(@PayloadJson, '$.examen_fisico_opciones.abdomen');
+            
             INSERT INTO Consulta_Examen_Sistemas (ConsultaID, SistemaID, EsNormal, NotasAdicionales, CreadoEn)
             VALUES (@ConsultaID, 'abdomen', CASE WHEN EXISTS (SELECT 1 FROM OPENJSON(@HallazgosRaw) WHERE value = 'true' OR value = 1) THEN 0 ELSE 1 END, JSON_VALUE(@PayloadJson, '$.examen_fisico_notas.abdomen'), GETDATE());
-            SET @ExamenID = SCOPE_IDENTITY();
-            INSERT INTO Consulta_Hallazgos (ExamenSistemaID, NombreHallazgo) SELECT @ExamenID, [key] FROM OPENJSON(@HallazgosRaw) WHERE value = 'true' OR value = 1;
+            
+            SET @ExamenAbdomenID = SCOPE_IDENTITY();
+            
+            IF @ExamenAbdomenID IS NOT NULL AND @ConsultaID IS NOT NULL
+            BEGIN
+                INSERT INTO Consulta_Hallazgos (ConsultaID, ExamenSistemaID, NombreHallazgo, Activo)
+                SELECT @ConsultaID, @ExamenAbdomenID, j.[key], 1
+                FROM OPENJSON(@HallazgosRaw) j
+                WHERE j.value = 'true' OR j.value = 1;
+            END
 
+            -- --- Sistema Neurológico ---
+            DECLARE @ExamenNeuroID INT;
             SET @HallazgosRaw = JSON_QUERY(@PayloadJson, '$.examen_fisico_opciones.neurologico');
+            
             INSERT INTO Consulta_Examen_Sistemas (ConsultaID, SistemaID, EsNormal, NotasAdicionales, CreadoEn)
             VALUES (@ConsultaID, 'neurologico', CASE WHEN EXISTS (SELECT 1 FROM OPENJSON(@HallazgosRaw) WHERE value = 'true' OR value = 1) THEN 0 ELSE 1 END, JSON_VALUE(@PayloadJson, '$.examen_fisico_notas.neurologico'), GETDATE());
-            SET @ExamenID = SCOPE_IDENTITY();
-            INSERT INTO Consulta_Hallazgos (ExamenSistemaID, NombreHallazgo) SELECT @ExamenID, [key] FROM OPENJSON(@HallazgosRaw) WHERE value = 'true' OR value = 1;
+            
+            SET @ExamenNeuroID = SCOPE_IDENTITY();
+            
+            IF @ExamenNeuroID IS NOT NULL AND @ConsultaID IS NOT NULL
+            BEGIN
+                INSERT INTO Consulta_Hallazgos (ConsultaID, ExamenSistemaID, NombreHallazgo, Activo)
+                SELECT @ConsultaID, @ExamenNeuroID, j.[key], 1
+                FROM OPENJSON(@HallazgosRaw) j
+                WHERE j.value = 'true' OR j.value = 1;
+            END
 
-            UPDATE Citas SET EstadoCita = @EstadoFinalCita WHERE CitaID = @CitaID;
+            -- 5. ACTUALIZACIÓN DEL ESTADO DE LA CITA
+            UPDATE Citas 
+            SET EstadoCita = @EstadoFinalCita,
+                Motivo = ISNULL(NULLIF(@NotasMedicas, ''), Motivo)
+            WHERE CitaID = @CitaID;
 
         COMMIT TRANSACTION;
     END TRY
@@ -168,7 +262,6 @@ ALTER TABLE Recetas WITH CHECK ADD FOREIGN KEY(ConsultaID)
 REFERENCES Consultas (ConsultaID);
 GO
 
-USE DB_MedCore_Global;
-GO
+
 
 
